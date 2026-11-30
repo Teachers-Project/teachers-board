@@ -278,7 +278,7 @@ service cloud.firestore {
     }
 
     match /public_questions/{questionId} {
-      allow read: if isVerifiedTeacher();
+      allow read: if isVerifiedTeacher() && (resource.data.get('hidden', false) != true || resource.data.authorUid == request.auth.uid || isBoardAdmin());
       allow create: if isVerifiedTeacher()
         && request.resource.data.authorUid == request.auth.uid
         && request.resource.data.reportCount == 0
@@ -291,12 +291,22 @@ service cloud.firestore {
     }
 
     match /posts/{postId} {
-      allow read: if isVerifiedTeacher();
+      // 관리자는 교사 인증 없이도 읽는다(신고 관리용). 가려진 글은 작성자와 관리자만 읽는다.
+      allow read: if (isVerifiedTeacher() && (resource.data.get('hidden', false) != true || resource.data.authorUid == request.auth.uid))
+        || isBoardAdmin();
+      // 관리자는 신고로 가려진 글을 복구할 수 있다. 가림 상태와 신고 수만 바꿀 수 있다.
+      allow update: if isBoardAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hidden', 'hiddenAt', 'reportCount']);
       allow create: if isVerifiedTeacher()
         && request.resource.data.authorUid == request.auth.uid
         && request.resource.data.body is string
         && request.resource.data.body.size() > 0
         && request.resource.data.body.size() <= 2000
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.category in ['질문', '자유']
+        && request.resource.data.hidden == false
         && request.resource.data.reportCount == 0
         && request.resource.data.createdAt == request.time;
       // 작성 후 24시간 안에서만 작성자가 고칠 수 있다.
@@ -305,8 +315,25 @@ service cloud.firestore {
         && request.time < resource.data.createdAt + duration.value(24, 'h')
         && request.resource.data.authorUid == resource.data.authorUid
         && request.resource.data.reportCount == resource.data.reportCount
+        && request.resource.data.get('hidden', false) == resource.data.get('hidden', false)
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.body.size() > 0
         && request.resource.data.body.size() <= 2000;
       allow delete: if (isVerifiedTeacher() && resource.data.authorUid == request.auth.uid) || isBoardAdmin();
+
+      // 답변. 로그인한 인증 교사만 읽고 쓰며, 작성자나 관리자가 지운다. 답변 신고는 후속 작업.
+      match /comments/{commentId} {
+        allow read: if isVerifiedTeacher();
+        allow create: if isVerifiedTeacher()
+          && request.resource.data.authorUid == request.auth.uid
+          && request.resource.data.body is string
+          && request.resource.data.body.size() > 0
+          && request.resource.data.body.size() <= 500
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if (isVerifiedTeacher() && resource.data.authorUid == request.auth.uid) || isBoardAdmin();
+      }
     }
 
     // 신고는 서버 함수만 만든다. 자기 글 신고와 중복 신고를 서버에서 막는다.
