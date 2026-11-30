@@ -1,0 +1,325 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isGoogleTeacherLogin() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == "google.com"
+        && request.auth.token.email_verified == true;
+    }
+
+    // 관리자. 교사 목록(teachers)을 고칠 수 있다.
+    function isOwner() {
+      return isGoogleTeacherLogin()
+        && request.auth.token.email == "byeongseon8@gmail.com";
+    }
+
+    // 관리자이거나 teachers/{소문자 이메일} 문서가 있는 구글 계정만 교사다.
+    function isTeacher() {
+      return isOwner()
+        || (isGoogleTeacherLogin()
+          && exists(/databases/$(database)/documents/teachers/$(request.auth.token.email.lower())));
+    }
+
+    // 교사 목록. 교사는 읽기만(로그인 확인용), 관리자만 추가·삭제한다.
+    match /teachers/{email} {
+      allow read: if isTeacher();
+      allow write: if isOwner();
+    }
+
+    // 정답은 교사 계정만 읽는다. 참가자 화면과 방 문서에는 넣지 않는다.
+    // 읽기: 관리자, 문제를 만든 교사, 또는 공개(public) 문제를 본 교사.
+    // 쓰기: 관리자 또는 문제를 만든 교사. 문제 문서를 먼저 만든 뒤 정답을 쓴다.
+    match /answerKeys/{questionId} {
+      allow read: if isTeacher()
+        && (isOwner()
+          || get(/databases/$(database)/documents/questions/$(questionId)).data.get('visibility', 'public') == 'public'
+          || get(/databases/$(database)/documents/questions/$(questionId)).data.get('ownerEmail', '') == request.auth.token.email);
+
+      allow write: if isTeacher()
+        && (isOwner()
+          || (exists(/databases/$(database)/documents/questions/$(questionId))
+            && get(/databases/$(database)/documents/questions/$(questionId)).data.get('ownerEmail', '') == request.auth.token.email));
+    }
+
+    // 문제 문장과 보기. 정답은 없다.
+    // 읽기: 공개(public) 문제는 로그인한 사용자 모두, 개인(private) 문제는 만든 교사만.
+    // 기존 문제는 visibility 필드가 없으므로 공개로 본다.
+    // 쓰기: 교사가 만들 때는 본인 이메일로 개인 문제만 만든다. 수정·삭제는 만든 교사와 관리자만.
+    // 공개 전환은 교사 인증 기능을 넣는 2단계에서 열 예정이라 지금은 막는다.
+    match /questions/{questionId} {
+      allow read: if request.auth != null
+        && (resource.data.get('visibility', 'public') == 'public'
+          || resource.data.get('ownerEmail', '') == request.auth.token.email);
+
+      allow create: if isTeacher()
+        && request.resource.data.ownerEmail == request.auth.token.email
+        && request.resource.data.visibility == 'private'
+        && request.resource.data.type in ['ox', 'choice', 'short']
+        && request.resource.data.prompt is string
+        && request.resource.data.prompt.size() > 0
+        && request.resource.data.prompt.size() <= 200
+        && (request.resource.data.type != 'choice'
+          || (request.resource.data.choices is list
+            && request.resource.data.choices.size() >= 2
+            && request.resource.data.choices.size() <= 5));
+
+      allow update: if isTeacher()
+        && (isOwner()
+          || (resource.data.get('ownerEmail', '') == request.auth.token.email
+            && request.resource.data.ownerEmail == request.auth.token.email
+            && request.resource.data.visibility == 'private'));
+
+      allow delete: if isTeacher()
+        && (isOwner() || resource.data.get('ownerEmail', '') == request.auth.token.email);
+    }
+
+    match /gameSets/{setId} {
+      allow read: if request.auth != null;
+      allow write: if isTeacher();
+    }
+
+    match /missions/{missionId} {
+      allow read: if request.auth != null;
+      allow write: if isTeacher();
+    }
+
+    // 방에 들어오려면 익명 로그인이 되어 있어야 한다.
+    // 호스트만 방 문서를 만들고, 참가자는 자기 닉네임 문서만 쓴다.
+    match /rooms/{roomId} {
+      allow read: if request.auth != null;
+
+      allow create: if request.auth != null
+        && request.resource.data.hostId == request.auth.uid
+        && request.resource.data.code == roomId
+        && request.resource.data.code is string
+        && request.resource.data.code.size() == 4
+        && request.resource.data.phase == "lobby"
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.keys().hasOnly(["code", "hostId", "phase", "createdAt"]);
+
+      allow update: if request.auth != null
+        && resource.data.hostId == request.auth.uid
+        && request.resource.data.hostId == resource.data.hostId;
+
+      allow delete: if request.auth != null
+        && resource.data.hostId == request.auth.uid;
+
+      match /players/{playerId} {
+        allow read: if request.auth != null;
+
+        allow create, update: if request.auth != null
+          && request.auth.uid == playerId
+          && request.resource.data.nickname is string
+          && request.resource.data.nickname.size() > 0
+          && request.resource.data.nickname.size() <= 16
+          && !request.resource.data.nickname.matches('.*시발.*')
+          && !request.resource.data.nickname.matches('.*씨발.*')
+          && !request.resource.data.nickname.matches('.*병신.*')
+          && !request.resource.data.nickname.matches('.*지랄.*')
+          && !request.resource.data.nickname.matches('.*개새끼.*')
+          && request.resource.data.joinedAt is timestamp
+          && request.resource.data.keys().hasOnly(["nickname", "joinedAt", "team"])
+          && (!("team" in request.resource.data)
+            || (request.resource.data.team is int
+              && request.resource.data.team >= 1
+              && request.resource.data.team <= 8
+              && request.resource.data.team <= get(/databases/$(database)/documents/rooms/$(roomId)).data.get('teamCount', 0)));
+
+        allow delete: if request.auth != null
+          && (request.auth.uid == playerId
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid);
+      }
+
+      // 참가자는 이번 문제의 자기 답만 한 번 쓴다. 문제 문장과 정답은 방에 없다.
+      match /answers/{playerId} {
+        allow read: if request.auth != null
+          && (request.auth.uid == playerId
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid);
+
+        allow create, update: if request.auth != null
+          && request.auth.uid == playerId
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.phase == "question"
+          && request.resource.data.questionId == get(/databases/$(database)/documents/rooms/$(roomId)).data.questionId
+          && request.resource.data.answeredAt is timestamp
+          && (
+            (get(/databases/$(database)/documents/rooms/$(roomId)).data.questionType == "ox"
+              && request.resource.data.choice in ["O", "X"]
+              && request.resource.data.keys().hasOnly(["questionId", "choice", "answeredAt"]))
+            || (get(/databases/$(database)/documents/rooms/$(roomId)).data.questionType == "short"
+              && request.resource.data.text is string
+              && request.resource.data.text.size() > 0
+              && request.resource.data.text.size() <= 40
+              && request.resource.data.keys().hasOnly(["questionId", "text", "answeredAt"]))
+            || (get(/databases/$(database)/documents/rooms/$(roomId)).data.questionType == "choice"
+              && request.resource.data.choice in ["1", "2", "3", "4", "5"]
+              && request.resource.data.get("predict", "1") in ["1", "2", "3", "4", "5"]
+              && request.resource.data.keys().hasOnly(["questionId", "choice", "predict", "answeredAt"]))
+            || (get(/databases/$(database)/documents/rooms/$(roomId)).data.questionType in ["number", "slider"]
+              && request.resource.data.number is number
+              && request.resource.data.number >= -1000000
+              && request.resource.data.number <= 1000000
+              && request.resource.data.keys().hasOnly(["questionId", "number", "answeredAt"]))
+            || (get(/databases/$(database)/documents/rooms/$(roomId)).data.questionType == "timing"
+              && request.resource.data.elapsedMs is int
+              && request.resource.data.elapsedMs >= 0
+              && request.resource.data.elapsedMs <= 120000
+              && request.resource.data.keys().hasOnly(["questionId", "elapsedMs", "answeredAt"]))
+          );
+      }
+
+      // 채점 결과만 저장한다. 정답 글자는 넣지 않는다.
+      match /results/{playerId} {
+        allow read: if request.auth != null
+          && (request.auth.uid == playerId
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid);
+
+        allow create, update: if request.auth != null
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid
+          && request.resource.data.correct is bool
+          && request.resource.data.questionId is string
+          && request.resource.data.questionId.size() > 0
+          && request.resource.data.questionId.size() <= 12
+          && request.resource.data.roundPoints is int
+          && request.resource.data.roundPoints >= 0
+          && request.resource.data.roundPoints <= 2000
+          && request.resource.data.points is int
+          && request.resource.data.points >= 0
+          && request.resource.data.points <= 30000
+          && (
+            request.resource.data.keys().hasOnly(["correct", "points", "roundPoints", "questionId"])
+            || (request.resource.data.keys().hasOnly(["correct", "points", "roundPoints", "questionId", "eliminated", "revivesLeft", "revived"])
+              && request.resource.data.eliminated is bool
+              && request.resource.data.revived is bool
+              && request.resource.data.revivesLeft is int
+              && request.resource.data.revivesLeft >= 0
+              && request.resource.data.revivesLeft <= 1)
+          );
+      }
+
+      // 역할·비밀 미션. 참가자는 자기 것만 읽고, 호스트만 쓴다.
+      match /assignments/{playerId} {
+        allow read: if request.auth != null
+          && (request.auth.uid == playerId
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid);
+
+        allow create, update: if request.auth != null
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 80
+          && request.resource.data.kind in ["role", "secret"]
+          && request.resource.data.round is int
+          && request.resource.data.keys().hasOnly(["text", "kind", "round"]);
+
+        allow delete: if request.auth != null
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid;
+      }
+
+      // 함께 누르기. 휴대폰이 자기 누른 횟수만 올리고, 호스트가 합계를 본다.
+      match /taps/{playerId} {
+        allow read: if request.auth != null
+          && (request.auth.uid == playerId
+            || get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid);
+
+        allow create, update: if request.auth != null
+          && request.auth.uid == playerId
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.mode == "coop-tap"
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.phase == "tap"
+          && request.resource.data.count is int
+          && request.resource.data.count >= 0
+          && request.resource.data.count <= 2000
+          && request.resource.data.updatedAt is timestamp
+          && request.resource.data.keys().hasOnly(["count", "updatedAt"])
+          && (!exists(/databases/$(database)/documents/rooms/$(roomId)/taps/$(playerId))
+            || request.resource.data.count >= resource.data.count);
+      }
+    }
+
+    // ===== 교사 익명 게시판(techerboard) =====
+    // 클래스벨의 isTeacher()(구글 로그인 + teachers 목록)와 이름이 겹치지 않게 따로 둔다.
+    // 익명 로그인(방 참가자)은 게시판 쪽 로그인으로 치지 않는다.
+    function isBoardUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != "anonymous";
+    }
+
+    function isBoardAdmin() {
+      return isBoardUser() && request.auth.token.admin == true;
+    }
+
+    // 이메일 인증이 살아 있는 교사. 만료일(expiresAt)은 서버 함수가 1년 뒤로 적는다.
+    function isVerifiedTeacher() {
+      return isBoardUser()
+        && exists(/databases/$(database)/documents/teacherVerifications/$(request.auth.uid))
+        && get(/databases/$(database)/documents/teacherVerifications/$(request.auth.uid)).data.expiresAt > request.time;
+    }
+
+    match /users/{uid} {
+      allow read: if isBoardUser() && request.auth.uid == uid;
+      allow create: if isBoardUser() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['nickname', 'createdAt'])
+        && request.resource.data.nickname is string
+        && request.resource.data.nickname.size() > 0
+        && request.resource.data.nickname.size() <= 16;
+      allow update: if isBoardUser() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['nickname'])
+        && request.resource.data.nickname.size() <= 16;
+      // 계정 삭제는 클라이언트에서 하지 않는다. 요청 흐름(후속 작업)으로만 처리한다.
+      allow delete: if false;
+    }
+
+    match /teacherVerifications/{uid} {
+      allow read: if isBoardUser() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /emailCodes/{uid} {
+      allow read, write: if false;
+    }
+
+    match /public_questions/{questionId} {
+      allow read: if isVerifiedTeacher();
+      allow create: if isVerifiedTeacher()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.reportCount == 0
+        && request.resource.data.createdAt == request.time;
+      allow update: if isVerifiedTeacher()
+        && resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorUid == resource.data.authorUid
+        && request.resource.data.reportCount == resource.data.reportCount;
+      allow delete: if (isVerifiedTeacher() && resource.data.authorUid == request.auth.uid) || isBoardAdmin();
+    }
+
+    match /posts/{postId} {
+      allow read: if isVerifiedTeacher();
+      allow create: if isVerifiedTeacher()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.body is string
+        && request.resource.data.body.size() > 0
+        && request.resource.data.body.size() <= 2000
+        && request.resource.data.reportCount == 0
+        && request.resource.data.createdAt == request.time;
+      // 작성 후 24시간 안에서만 작성자가 고칠 수 있다.
+      allow update: if isVerifiedTeacher()
+        && resource.data.authorUid == request.auth.uid
+        && request.time < resource.data.createdAt + duration.value(24, 'h')
+        && request.resource.data.authorUid == resource.data.authorUid
+        && request.resource.data.reportCount == resource.data.reportCount
+        && request.resource.data.body.size() <= 2000;
+      allow delete: if (isVerifiedTeacher() && resource.data.authorUid == request.auth.uid) || isBoardAdmin();
+    }
+
+    // 신고는 서버 함수만 만든다. 자기 글 신고와 중복 신고를 서버에서 막는다.
+    match /reports/{reportId} {
+      allow read: if isBoardAdmin();
+      allow write: if false;
+    }
+
+    // 관리자 삭제 기록. 관리자만 남길 수 있고, 고치거나 지울 수 없다.
+    match /moderationLog/{logId} {
+      allow read: if isBoardAdmin();
+      allow create: if isBoardAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
