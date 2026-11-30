@@ -1,0 +1,181 @@
+# ============================================
+# techerboard .gitignore
+# Stack: Spring Boot (Java/Kotlin, Gradle/Maven) + React/Vite + Firebase
+# ============================================
+
+# ---------- OS ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+# ---------- IDE ----------
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json.example
+.fleet/
+.run/
+nbproject/
+*.sublime-workspace
+
+# ---------- Git tools ----------
+*.orig
+*.rej
+*.bak
+
+# ---------- Java / Spring Boot ----------
+target/
+build/
+bin/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+hs_err_pid*
+replay_pid*
+.mvn/wrapper/maven-wrapper.jar
+.gradle/
+gradle-app.setting
+!gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.jar
+.apt_generated/
+.factorypath
+
+# Spring: local/secret config (keep examples committed)
+src/main/resources/application-local.yml
+src/main/resources/application-local.properties
+src/main/resources/application-secret*.yml
+src/main/resources/application-secret*.properties
+src/main/resources/application-dev-secret*
+src/test/resources/application-local*.yml
+**/application-local.yml
+**/application-local.properties
+**/application-secret*.yml
+**/application-secret*.properties
+**/*.env
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# ---------- Firebase ----------
+.firebase/
+firebase-debug.log*
+firebase-debug.*.log*
+.runtimeconfig.json
+firestore-debug.log
+ui-debug.log
+database-debug.log
+pubsub-debug.log
+storage-debug.log
+# Service account / admin keys — NEVER commit
+**/serviceAccountKey*.json
+**/*-firebase-adminsdk-*.json
+**/firebase-adminsdk*.json
+**/google-services.json
+**/GoogleService-Info.plist
+
+# ---------- Credentials / secrets ----------
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+!*.example.crt
+secrets/
+credentials/
+**/credentials.json
+**/secrets.json
+**/secrets.yml
+**/secrets.yaml
+.npmrc.local
+
+# ---------- Node / React / Vite ----------
+node_modules/
+frontend/node_modules/
+client/node_modules/
+web/node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+.cache/
+.parcel-cache/
+.eslintcache
+.stylelintcache
+coverage/
+.nyc_output/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+.pnpm-store/
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/sdks
+!.yarn/versions
+.yarn-integrity
+*.tsbuildinfo
+
+# ---------- Env files ----------
+.env
+.env.local
+.env.*.local
+.env.development
+.env.production
+.env.test
+!.env.example
+
+# ---------- Testing ----------
+test-results/
+playwright-report/
+playwright/.cache/
+cypress/videos/
+cypress/screenshots/
+
+# ---------- Logs / runtime ----------
+logs/
+*.log
+pids
+*.pid
+*.seed
+*.pid.lock
+tmp/
+temp/
+.tmp/
+
+# ---------- Uploads / local data ----------
+uploads/
+local-data/
+*.sqlite
+*.sqlite3
+*.db
+dump.rdb
+
+# ---------- Deploy / infra artifacts ----------
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+*.tfvars
+.vercel/
+.netlify/
+.serverless/
+# Firebase
+firebase-debug.log
+functions/node_modules/
+*.env
+serviceAccount*.json
