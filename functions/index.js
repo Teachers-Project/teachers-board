@@ -6,6 +6,7 @@ import { HttpsError, onCall } from "firebase-functions/v2/https";
 import nodemailer from "nodemailer";
 import { isAllowedTeacherEmail, normalizeEmail } from "./lib/domains.js";
 import { CODE_TTL_MS, hashCode, judgeCode, makeCode } from "./lib/code.js";
+import { judgeReport, reportKey, shouldHide } from "./lib/report.js";
 
 setGlobalOptions({ region: "asia-northeast3", maxInstances: 10 });
 initializeApp();
@@ -106,4 +107,59 @@ export const verifyTeacherCode = onCall(async (request) => {
   await batch.commit();
 
   return { ok: true, validDays: VERIFY_DAYS };
+});
+
+// 교사가 글이나 공개 문제를 신고한다. 서로 다른 교사 3명이면 목록에서 숨긴다.
+export const reportContent = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const type = request.data?.type;
+  const targetId = String(request.data?.id ?? "").trim();
+  const collection = type === "post" ? "posts" : type === "question" ? "public_questions" : null;
+  if (!collection || !targetId) {
+    throw new HttpsError("invalid-argument", "신고 대상이 올바르지 않습니다.");
+  }
+
+  const verification = await db.doc(`teacherVerifications/${uid}`).get();
+  const verified = verification.exists && verification.data().expiresAt.toMillis() > Date.now();
+
+  const targetRef = db.doc(`${collection}/${targetId}`);
+  const reportRef = db.doc(`reports/${reportKey(type, targetId, uid)}`);
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const target = await tx.get(targetRef);
+    if (!target.exists) {
+      return { status: "missing" };
+    }
+    const existing = await tx.get(reportRef);
+    const decision = judgeReport({
+      verified,
+      isOwner: target.data().authorUid === uid,
+      alreadyReported: existing.exists
+    });
+    if (decision !== "ok") {
+      return { status: decision };
+    }
+    const count = (target.data().reportCount ?? 0) + 1;
+    tx.set(reportRef, { type, targetId, reporterUid: uid, createdAt: FieldValue.serverTimestamp() });
+    const update = { reportCount: count };
+    if (shouldHide(count)) {
+      update.hidden = true;
+      update.hiddenAt = FieldValue.serverTimestamp();
+    }
+    tx.update(targetRef, update);
+    return { status: "ok", hidden: shouldHide(count) };
+  });
+
+  switch (outcome.status) {
+    case "not-verified":
+      throw new HttpsError("permission-denied", "교사 인증을 마친 계정만 신고할 수 있습니다.");
+    case "missing":
+      throw new HttpsError("not-found", "신고할 글을 찾을 수 없습니다.");
+    case "own":
+      throw new HttpsError("failed-precondition", "본인 글은 신고할 수 없습니다.");
+    case "duplicate":
+      return { ok: true, duplicate: true };
+    default:
+      return { ok: true, duplicate: false, hidden: outcome.hidden };
+  }
 });
