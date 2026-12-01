@@ -336,6 +336,30 @@ service cloud.firestore {
       }
     }
 
+    // 공지사항. 인증된 교사와 관리자가 읽고, 쓰기는 관리자만 한다.
+    match /notices/{noticeId} {
+      allow read: if isVerifiedTeacher() || isBoardAdmin();
+      allow create: if isBoardAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.body is string
+        && request.resource.data.body.size() > 0
+        && request.resource.data.body.size() <= 3000
+        && request.resource.data.pinned is bool
+        && request.resource.data.createdAt == request.time;
+      allow update: if isBoardAdmin()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.body is string
+        && request.resource.data.body.size() > 0
+        && request.resource.data.body.size() <= 3000
+        && request.resource.data.pinned is bool
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isBoardAdmin();
+    }
+
     // 신고는 서버 함수만 만든다. 자기 글 신고와 중복 신고를 서버에서 막는다.
     match /reports/{reportId} {
       allow read: if isBoardAdmin();
