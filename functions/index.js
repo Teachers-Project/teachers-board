@@ -1,4 +1,5 @@
 import { initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { defineSecret } from "firebase-functions/params";
 import { setGlobalOptions } from "firebase-functions/v2";
@@ -7,6 +8,7 @@ import nodemailer from "nodemailer";
 import { isAllowedTeacherEmail, normalizeEmail } from "./lib/domains.js";
 import { CODE_TTL_MS, hashCode, judgeCode, makeCode } from "./lib/code.js";
 import { judgeReport, reportKey, shouldHide } from "./lib/report.js";
+import { judgeAccountDelete } from "./lib/account.js";
 
 setGlobalOptions({ region: "asia-northeast3", maxInstances: 10 });
 initializeApp();
@@ -17,6 +19,7 @@ const gmailAppPassword = defineSecret("GMAIL_APP_PASSWORD");
 
 const RESEND_WAIT_MS = 60 * 1000; // 재발송은 1분 뒤부터
 const VERIFY_DAYS = 365;          // 교사 인증 유효기간 1년
+const CONSENT_VERSION = "2026-12-01"; // 약관·개인정보 안내 시행일
 
 function requireAuth(request) {
   if (!request.auth) {
@@ -32,6 +35,12 @@ export const sendTeacherCode = onCall({ secrets: [gmailUser, gmailAppPassword] }
     throw new HttpsError("invalid-argument", "교육청 공직 메일(예: @sen.go.kr)만 사용할 수 있습니다.");
   }
 
+  // 약관·개인정보 수집 동의와 만 14세 이상 확인이 없으면 메일 주소를 받지 않는다.
+  const consent = request.data?.consent;
+  if (!consent || consent.terms !== true || consent.privacy !== true || consent.age14 !== true || consent.version !== CONSENT_VERSION) {
+    throw new HttpsError("failed-precondition", "이용약관과 개인정보 수집·이용에 동의해 주세요.");
+  }
+
   const ref = db.doc(`emailCodes/${uid}`);
   const previous = await ref.get();
   if (previous.exists && Date.now() - previous.data().sentAt.toMillis() < RESEND_WAIT_MS) {
@@ -44,6 +53,7 @@ export const sendTeacherCode = onCall({ secrets: [gmailUser, gmailAppPassword] }
     codeHash: hashCode(uid, code),
     sentAt: FieldValue.serverTimestamp(),
     expiresAt: Timestamp.fromMillis(Date.now() + CODE_TTL_MS),
+    consentVersion: CONSENT_VERSION,
     attempts: 0
   });
 
@@ -101,6 +111,8 @@ export const verifyTeacherCode = onCall(async (request) => {
   batch.set(db.doc(`teacherVerifications/${uid}`), {
     emailDomain: data.email.slice(data.email.lastIndexOf("@") + 1),
     verifiedAt: FieldValue.serverTimestamp(),
+    consentAt: FieldValue.serverTimestamp(),
+    consentVersion: data.consentVersion ?? CONSENT_VERSION,
     expiresAt: Timestamp.fromMillis(Date.now() + VERIFY_DAYS * 24 * 60 * 60 * 1000)
   });
   batch.delete(ref);
@@ -162,4 +174,65 @@ export const reportContent = onCall(async (request) => {
     default:
       return { ok: true, duplicate: false, hidden: outcome.hidden };
   }
+});
+
+// ---------- 계정 삭제 ----------
+// 탈퇴(본인)와 제재(관리자)가 같은 절차를 쓴다. 글·답변·신고 기록·인증 기록을 지운 뒤 로그인 계정을 지운다.
+async function purgeUser(uid) {
+  // 내가 쓴 글(하위 답변 포함)
+  const posts = await db.collection("posts").where("authorUid", "==", uid).get();
+  for (const post of posts.docs) {
+    await db.recursiveDelete(post.ref);
+  }
+  // 다른 사람 글에 단 내 답변
+  const comments = await db.collectionGroup("comments").where("authorUid", "==", uid).get();
+  for (const comment of comments.docs) {
+    await comment.ref.delete();
+  }
+  // 내가 한 신고 기록
+  const reports = await db.collection("reports").where("reporterUid", "==", uid).get();
+  for (const report of reports.docs) {
+    await report.ref.delete();
+  }
+  await db.doc(`teacherVerifications/${uid}`).delete();
+  await db.doc(`emailCodes/${uid}`).delete();
+  await db.doc(`users/${uid}`).delete();
+  try {
+    await getAuth().deleteUser(uid);
+  } catch (error) {
+    if (error?.code !== "auth/user-not-found") throw error;
+  }
+}
+
+export const deleteMyAccount = onCall(async (request) => {
+  const uid = requireAuth(request);
+  await purgeUser(uid);
+  return { ok: true };
+});
+
+export const adminDeleteAccount = onCall(async (request) => {
+  const actorUid = requireAuth(request);
+  const targetUid = String(request.data?.uid ?? "").trim();
+  let targetIsAdmin = false;
+  try {
+    targetIsAdmin = (await getAuth().getUser(targetUid)).customClaims?.admin === true;
+  } catch {
+    targetIsAdmin = false;
+  }
+  const decision = judgeAccountDelete({
+    actorUid,
+    targetUid,
+    actorIsAdmin: request.auth.token.admin === true,
+    targetIsAdmin
+  });
+  if (decision === "invalid") throw new HttpsError("invalid-argument", "삭제할 계정이 올바르지 않습니다.");
+  if (decision === "not-admin") throw new HttpsError("permission-denied", "관리자만 할 수 있습니다.");
+  if (decision === "self") throw new HttpsError("failed-precondition", "내 계정은 탈퇴 화면에서 삭제해 주세요.");
+  if (decision === "target-admin") throw new HttpsError("failed-precondition", "관리자 계정은 삭제할 수 없습니다.");
+
+  await purgeUser(targetUid);
+  await db.collection("moderationLog").add({
+    adminUid: actorUid, action: "account-delete", targetType: "account", targetId: targetUid, title: "", createdAt: FieldValue.serverTimestamp()
+  });
+  return { ok: true };
 });
