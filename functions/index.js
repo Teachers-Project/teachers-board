@@ -3,12 +3,13 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { defineSecret } from "firebase-functions/params";
 import { setGlobalOptions } from "firebase-functions/v2";
+import { onDocumentCreated, onDocumentDeleted } from "firebase-functions/v2/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import nodemailer from "nodemailer";
 import { isAllowedTeacherEmail, normalizeEmail } from "./lib/domains.js";
 import { CODE_TTL_MS, hashCode, judgeCode, makeCode } from "./lib/code.js";
 import { judgeReport, reportKey, shouldHide } from "./lib/report.js";
-import { judgeAccountDelete } from "./lib/account.js";
+import { banKey, judgeAccountDelete } from "./lib/account.js";
 
 setGlobalOptions({ region: "asia-northeast3", maxInstances: 10 });
 initializeApp();
@@ -39,6 +40,12 @@ export const sendTeacherCode = onCall({ secrets: [gmailUser, gmailAppPassword] }
   const consent = request.data?.consent;
   if (!consent || consent.terms !== true || consent.privacy !== true || consent.age14 !== true || consent.version !== CONSENT_VERSION) {
     throw new HttpsError("failed-precondition", "이용약관과 개인정보 수집·이용에 동의해 주세요.");
+  }
+
+  // 제재로 삭제된 계정은 같은 구글 계정으로 다시 인증할 수 없다.
+  const account = await getAuth().getUser(uid);
+  if (account.email && (await db.doc(`bannedAccounts/${banKey(account.email)}`).get()).exists) {
+    throw new HttpsError("permission-denied", "이용이 제한된 계정입니다. 문의: ybs8624@naver.com");
   }
 
   const ref = db.doc(`emailCodes/${uid}`);
@@ -126,15 +133,19 @@ export const reportContent = onCall(async (request) => {
   const uid = requireAuth(request);
   const type = request.data?.type;
   const targetId = String(request.data?.id ?? "").trim();
-  const collection = type === "post" ? "posts" : type === "question" ? "public_questions" : null;
-  if (!collection || !targetId) {
+  const postId = String(request.data?.postId ?? "").trim();
+  const targetPath = type === "post" ? `posts/${targetId}`
+    : type === "question" ? `public_questions/${targetId}`
+    : type === "comment" && postId && !postId.includes("/") ? `posts/${postId}/comments/${targetId}`
+    : null;
+  if (!targetPath || !targetId || targetId.includes("/")) {
     throw new HttpsError("invalid-argument", "신고 대상이 올바르지 않습니다.");
   }
 
   const verification = await db.doc(`teacherVerifications/${uid}`).get();
   const verified = verification.exists && verification.data().expiresAt.toMillis() > Date.now();
 
-  const targetRef = db.doc(`${collection}/${targetId}`);
+  const targetRef = db.doc(targetPath);
   const reportRef = db.doc(`reports/${reportKey(type, targetId, uid)}`);
 
   const outcome = await db.runTransaction(async (tx) => {
@@ -152,7 +163,9 @@ export const reportContent = onCall(async (request) => {
       return { status: decision };
     }
     const count = (target.data().reportCount ?? 0) + 1;
-    tx.set(reportRef, { type, targetId, reporterUid: uid, createdAt: FieldValue.serverTimestamp() });
+    tx.set(reportRef, {
+      type, targetId, reporterUid: uid, createdAt: FieldValue.serverTimestamp(), ...(type === "comment" ? { postId } : {})
+    });
     const update = { reportCount: count };
     if (shouldHide(count)) {
       update.hidden = true;
@@ -166,9 +179,9 @@ export const reportContent = onCall(async (request) => {
     case "not-verified":
       throw new HttpsError("permission-denied", "교사 인증을 마친 계정만 신고할 수 있습니다.");
     case "missing":
-      throw new HttpsError("not-found", "신고할 글을 찾을 수 없습니다.");
+      throw new HttpsError("not-found", "신고할 대상을 찾을 수 없습니다.");
     case "own":
-      throw new HttpsError("failed-precondition", "본인 글은 신고할 수 없습니다.");
+      throw new HttpsError("failed-precondition", "본인이 쓴 글과 답변은 신고할 수 없습니다.");
     case "duplicate":
       return { ok: true, duplicate: true };
     default:
@@ -230,9 +243,37 @@ export const adminDeleteAccount = onCall(async (request) => {
   if (decision === "self") throw new HttpsError("failed-precondition", "내 계정은 탈퇴 화면에서 삭제해 주세요.");
   if (decision === "target-admin") throw new HttpsError("failed-precondition", "관리자 계정은 삭제할 수 없습니다.");
 
+  // 삭제하기 전에 메일을 읽어 재가입 차단 기록(해시)을 남긴다.
+  let targetEmail = "";
+  try { targetEmail = (await getAuth().getUser(targetUid)).email ?? ""; } catch { targetEmail = ""; }
   await purgeUser(targetUid);
+  if (targetEmail) {
+    await db.doc(`bannedAccounts/${banKey(targetEmail)}`).set({ createdAt: FieldValue.serverTimestamp() });
+  }
   await db.collection("moderationLog").add({
     adminUid: actorUid, action: "account-delete", targetType: "account", targetId: targetUid, title: "", createdAt: FieldValue.serverTimestamp()
   });
   return { ok: true };
 });
+
+// ---------- 글·답변 정리 ----------
+// 글이 지워지면(작성자·관리자·계정 삭제 어느 쪽이든) 달린 답변과 그 글에 대한 신고 기록을 함께 지운다.
+export const onPostDeleted = onDocumentDeleted("posts/{postId}", async (event) => {
+  const postId = event.params.postId;
+  await db.recursiveDelete(db.collection(`posts/${postId}/comments`));
+  const reports = await db.collection("reports").where("targetId", "==", postId).get();
+  for (const report of reports.docs) await report.ref.delete();
+  const replyReports = await db.collection("reports").where("postId", "==", postId).get();
+  for (const report of replyReports.docs) await report.ref.delete();
+});
+
+// 답변 수는 서버가 센다. 글이 이미 지워졌으면 갱신하지 않는다.
+async function bumpCommentCount(postId, delta) {
+  try {
+    await db.doc(`posts/${postId}`).update({ commentCount: FieldValue.increment(delta) });
+  } catch (error) {
+    if (error?.code !== 5) throw error; // 5: NOT_FOUND
+  }
+}
+export const onCommentCreated = onDocumentCreated("posts/{postId}/comments/{commentId}", (event) => bumpCommentCount(event.params.postId, 1));
+export const onCommentDeleted = onDocumentDeleted("posts/{postId}/comments/{commentId}", (event) => bumpCommentCount(event.params.postId, -1));
