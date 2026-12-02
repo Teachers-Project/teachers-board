@@ -5,11 +5,14 @@ import { defineSecret } from "firebase-functions/params";
 import { setGlobalOptions } from "firebase-functions/v2";
 import { onDocumentCreated, onDocumentDeleted } from "firebase-functions/v2/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import nodemailer from "nodemailer";
 import { isAllowedTeacherEmail, normalizeEmail } from "./lib/domains.js";
 import { CODE_TTL_MS, hashCode, judgeCode, makeCode } from "./lib/code.js";
 import { judgeReport, reportKey, shouldHide } from "./lib/report.js";
 import { banKey, judgeAccountDelete } from "./lib/account.js";
+import { judgeRoom } from "./lib/rooms.js";
+import { judgeMember, nextExpiry } from "./lib/members.js";
 
 setGlobalOptions({ region: "asia-northeast3", maxInstances: 10 });
 initializeApp();
@@ -21,6 +24,13 @@ const gmailAppPassword = defineSecret("GMAIL_APP_PASSWORD");
 const RESEND_WAIT_MS = 60 * 1000; // 재발송은 1분 뒤부터
 const VERIFY_DAYS = 365;          // 교사 인증 유효기간 1년
 const CONSENT_VERSION = "2026-12-01"; // 약관·개인정보 안내 시행일
+
+// 교사 인증 만료 시각(ms)을 로그인 토큰에 심는다. 다른 서비스(생기부 도우미 API)가 토큰만 보고 교사 여부를 판단한다.
+// 기존 클레임(관리자 등)은 그대로 두고 teacherUntil만 바꾼다. 토큰은 다시 발급받아야 반영된다.
+async function setTeacherClaim(uid, untilMs) {
+  const user = await getAuth().getUser(uid);
+  await getAuth().setCustomUserClaims(uid, { ...(user.customClaims ?? {}), teacherUntil: untilMs });
+}
 
 function requireAuth(request) {
   if (!request.auth) {
@@ -77,7 +87,7 @@ export const sendTeacherCode = onCall({ secrets: [gmailUser, gmailAppPassword] }
   await transport.sendMail({
     from: gmailUser.value(),
     to: email,
-    subject: "[클래스벨] 교사 인증번호",
+    subject: "[교무실 서랍] 교사 인증번호",
     text: `인증번호는 ${code} 입니다. 5분 안에 입력해 주세요.`
   });
 
@@ -114,18 +124,33 @@ export const verifyTeacherCode = onCall(async (request) => {
   }
 
   // 성공: 도메인과 만료일만 남기고 인증번호 기록은 지운다.
+  const expiresMs = Date.now() + VERIFY_DAYS * 24 * 60 * 60 * 1000;
   const batch = db.batch();
   batch.set(db.doc(`teacherVerifications/${uid}`), {
     emailDomain: data.email.slice(data.email.lastIndexOf("@") + 1),
     verifiedAt: FieldValue.serverTimestamp(),
     consentAt: FieldValue.serverTimestamp(),
     consentVersion: data.consentVersion ?? CONSENT_VERSION,
-    expiresAt: Timestamp.fromMillis(Date.now() + VERIFY_DAYS * 24 * 60 * 60 * 1000)
+    expiresAt: Timestamp.fromMillis(expiresMs)
   });
   batch.delete(ref);
   await batch.commit();
+  await setTeacherClaim(uid, expiresMs);
 
   return { ok: true, validDays: VERIFY_DAYS };
+});
+
+// 이미 인증을 마친 교사의 토큰에 인증 만료일을 심는다(이 기능 도입 전에 인증한 계정, 재로그인 등).
+// 클라이언트는 changed가 true이거나 토큰에 teacherUntil이 없으면 토큰을 새로 받아야 한다.
+export const syncTeacherClaim = onCall(async (request) => {
+  const uid = requireAuth(request);
+  const snap = await db.doc(`teacherVerifications/${uid}`).get();
+  const until = snap.exists ? snap.data().expiresAt.toMillis() : 0;
+  if (until <= Date.now()) return { ok: true, valid: false };
+  const user = await getAuth().getUser(uid);
+  const changed = user.customClaims?.teacherUntil !== until;
+  if (changed) await setTeacherClaim(uid, until);
+  return { ok: true, valid: true, changed, teacherUntil: until };
 });
 
 // 교사가 글이나 공개 문제를 신고한다. 서로 다른 교사 3명이면 목록에서 숨긴다.
@@ -277,3 +302,83 @@ async function bumpCommentCount(postId, delta) {
 }
 export const onCommentCreated = onDocumentCreated("posts/{postId}/comments/{commentId}", (event) => bumpCommentCount(event.params.postId, 1));
 export const onCommentDeleted = onDocumentDeleted("posts/{postId}/comments/{commentId}", (event) => bumpCommentCount(event.params.postId, -1));
+
+// ---------- 회원 관리(관리자) ----------
+// 회원 목록은 익명을 지키려고 이메일 원문 없이 닉네임·이메일 도메인·가입일·인증 만료일만 돌려준다.
+function requireAdmin(request) {
+  const uid = requireAuth(request);
+  if (request.auth.token.admin !== true) {
+    throw new HttpsError("permission-denied", "관리자만 할 수 있습니다.");
+  }
+  return uid;
+}
+
+const MEMBER_LIMIT = 500;
+export const adminListMembers = onCall(async (request) => {
+  requireAdmin(request);
+  const [snap, count] = await Promise.all([
+    db.collection("users").orderBy("createdAt", "desc").limit(MEMBER_LIMIT).get(),
+    db.collection("users").count().get()
+  ]);
+  const verifications = snap.docs.length
+    ? await db.getAll(...snap.docs.map((d) => db.doc(`teacherVerifications/${d.id}`)))
+    : [];
+  const now = Date.now();
+  const members = snap.docs.map((d, i) => {
+    const v = verifications[i];
+    const expiresAtMs = v.exists ? v.get("expiresAt")?.toMillis?.() ?? null : null;
+    return {
+      uid: d.id,
+      nickname: d.get("nickname") ?? "",
+      createdAt: d.get("createdAt")?.toMillis?.() ?? null,
+      emailDomain: v.exists ? v.get("emailDomain") ?? "" : "",
+      expiresAt: expiresAtMs,
+      status: judgeMember({ expiresAtMs }, now)
+    };
+  });
+  return { total: count.data().count, members };
+});
+
+// 교사 인증 연장(오늘부터 1년) 또는 해제(지금 끝냄). 기록은 남기고 만료일만 바꾼다.
+export const adminSetVerification = onCall(async (request) => {
+  const actorUid = requireAdmin(request);
+  const uid = String(request.data?.uid ?? "").trim();
+  const action = request.data?.action;
+  const expiresMs = nextExpiry(action, Date.now(), VERIFY_DAYS);
+  if (!uid || expiresMs === null) throw new HttpsError("invalid-argument", "요청이 올바르지 않습니다.");
+  const ref = db.doc(`teacherVerifications/${uid}`);
+  if (!(await ref.get()).exists) throw new HttpsError("not-found", "교사 인증 기록이 없는 회원입니다.");
+  await ref.update({ expiresAt: Timestamp.fromMillis(expiresMs) });
+  await setTeacherClaim(uid, expiresMs);
+  await db.collection("moderationLog").add({
+    adminUid: actorUid, action: action === "extend" ? "verify-extend" : "verify-revoke",
+    targetType: "account", targetId: uid, title: "", createdAt: FieldValue.serverTimestamp()
+  });
+  return { ok: true, expiresAt: expiresMs };
+});
+
+// ---------- 클래스벨 방 정리 ----------
+// 교사가 방을 초기화하면 방 문서만 지워지고 참가자·답·결과 같은 하위 기록은 남는다. 방이 지워지면 하위 기록도 함께 지운다.
+export const onRoomDeleted = onDocumentDeleted("rooms/{code}", async (event) => {
+  await db.recursiveDelete(db.doc(`rooms/${event.params.code}`));
+});
+
+// 매일 새벽에 (1) 방 문서 없이 남은 하위 기록 (2) 만든 지 24시간 넘은 방을 지운다.
+// 한 번에 지우는 방 수는 제한하고, 남은 것은 다음 날 이어서 지운다.
+const ROOM_CLEAN_LIMIT = 300;
+export const cleanOldRooms = onSchedule({ schedule: "every day 04:00", timeZone: "Asia/Seoul", timeoutSeconds: 540 }, async () => {
+  const refs = await db.collection("rooms").listDocuments(); // 하위 컬렉션만 남은 방도 포함해 돌려준다
+  const now = Date.now();
+  let orphan = 0, stale = 0, left = ROOM_CLEAN_LIMIT;
+  for (const ref of refs) {
+    if (left <= 0) break;
+    const snap = await ref.get();
+    const createdAt = snap.exists ? snap.get("createdAt") : null;
+    const verdict = judgeRoom({ exists: snap.exists, createdAtMs: createdAt?.toMillis?.() ?? null }, now);
+    if (verdict === "keep") continue;
+    await db.recursiveDelete(ref);
+    left -= 1;
+    if (verdict === "orphan") orphan += 1; else stale += 1;
+  }
+  console.log(`클래스벨 방 정리: 확인 ${refs.length}개, 고아 ${orphan}개, 오래된 방 ${stale}개 삭제`);
+});
